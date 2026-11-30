@@ -1,6 +1,5 @@
-use super::BufferKind;
-use super::budget::{Buffer, append};
 use super::compression::{CompressionEncoding, CompressionSettings, decompress};
+use super::storage::{Buffer, append};
 use super::{BufferSettings, DEFAULT_MAX_RECV_MESSAGE_SIZE, DecodeBuf, Decoder, HEADER_SIZE};
 use crate::{Code, Status, body::Body, metadata::MetadataMap};
 use bytes::Buf;
@@ -125,8 +124,8 @@ impl<T> Streaming<T> {
         B::Error: Into<crate::BoxError>,
         D: Decoder<Item = T, Error = Status> + Send + 'static,
     {
-        let buffer_size = decoder.buffer_settings().buffer_size;
-        let budget = decoder.buffer_budget();
+        let settings = decoder.buffer_settings();
+        let buffer_size = settings.buffer_size;
         Self {
             decoder: SyncWrapper::new(Box::new(decoder)),
             inner: StreamingInner {
@@ -138,14 +137,9 @@ impl<T> Streaming<T> {
                 )),
                 state: State::ReadHeader,
                 direction,
-                buf: Buffer::new(
-                    buffer_size,
-                    buffer_size,
-                    BufferKind::Receive,
-                    budget.clone(),
-                ),
+                buf: Buffer::new(buffer_size, buffer_size, settings.bounded),
                 trailers: None,
-                decompress_buf: Buffer::new(0, buffer_size, BufferKind::Decompressed, budget),
+                decompress_buf: Buffer::new(0, buffer_size, settings.bounded),
                 receive_high: (0, 0),
                 encoding,
                 max_message_size,
@@ -156,12 +150,12 @@ impl<T> Streaming<T> {
 
 impl StreamingInner {
     fn receive_limit(&mut self) -> Result<(), Status> {
-        if self.buf.guarded() {
+        if self.buf.bounded() {
             let limit = self
                 .receive_high
                 .0
                 .checked_add(self.receive_high.1)
-                .and_then(|n| n.checked_add(self.buf.floor()))
+                .and_then(|n| n.checked_add(HEADER_SIZE))
                 .ok_or_else(|| Status::resource_exhausted("receive capacity overflow"))?;
             self.buf.set_limit(limit);
         }
@@ -221,7 +215,9 @@ impl StreamingInner {
 
             self.receive_high.0 = self.receive_high.0.max(len);
             self.receive_limit()?;
-            self.buf.prepare(len)?;
+            if !self.buf.bounded() {
+                self.buf.prepare(len)?;
+            }
 
             self.state = State::ReadBody {
                 compression: compression_encoding,

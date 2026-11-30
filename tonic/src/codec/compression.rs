@@ -1,4 +1,4 @@
-use super::budget::{Buffer, Output};
+use super::storage::{Buffer, Output};
 use crate::{Status, metadata::MetadataValue};
 use bytes::{Buf, BufMut, BytesMut};
 #[cfg(feature = "deflate")]
@@ -252,7 +252,10 @@ pub(crate) fn compress(
     len: usize,
 ) -> Result<(), std::io::Error> {
     let buffer_growth_interval = settings.buffer_growth_interval;
-    let capacity = ((len / buffer_growth_interval) + 1) * buffer_growth_interval;
+    let capacity = (len / buffer_growth_interval)
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(buffer_growth_interval))
+        .ok_or_else(|| std::io::Error::other("compression capacity overflow"))?;
     out_buf.prepare(capacity).map_err(std::io::Error::other)?;
 
     #[cfg(any(feature = "gzip", feature = "deflate", feature = "zstd"))]
@@ -288,7 +291,7 @@ pub(crate) fn compress(
         }
     }
 
-    if decompressed_buf.guarded() {
+    if decompressed_buf.bounded() {
         decompressed_buf.bytes.clear();
     } else {
         decompressed_buf.bytes.advance(len);
@@ -312,17 +315,14 @@ pub(crate) fn decompress(
     len: usize,
 ) -> Result<(), std::io::Error> {
     let buffer_growth_interval = settings.buffer_growth_interval;
-    let estimate_decompressed_len = len * 2;
+    let estimate_decompressed_len = len.saturating_mul(2);
     let capacity = std::cmp::min(
         limit,
-        ((estimate_decompressed_len / buffer_growth_interval) + 1) * buffer_growth_interval,
+        (estimate_decompressed_len / buffer_growth_interval)
+            .saturating_add(1)
+            .saturating_mul(buffer_growth_interval),
     );
 
-    let state = out_buf
-        .budget()
-        .map(|budget| budget.decoder_state(settings.encoding))
-        .transpose()
-        .map_err(std::io::Error::other)?;
     out_buf.prepare(capacity).map_err(std::io::Error::other)?;
 
     #[cfg(any(feature = "gzip", feature = "deflate", feature = "zstd"))]
@@ -350,7 +350,6 @@ pub(crate) fn decompress(
         }
     }
 
-    drop(state);
     compressed_buf.bytes.advance(len);
 
     Ok(())
@@ -532,10 +531,10 @@ mod tests {
             zstd::encode_all(data, 3).unwrap()
         }
         fn decode(encoding: CompressionEncoding, input: &[u8]) -> Result<Vec<u8>, std::io::Error> {
-            let mut compressed =
-                Buffer::new(input.len(), 8192, super::super::BufferKind::Receive, None);
+            let mut compressed = Buffer::new(input.len(), 8192, false);
             compressed.bytes.extend_from_slice(input);
-            let mut out = Buffer::new(0, 8192, super::super::BufferKind::Decompressed, None);
+            let mut out = Buffer::new(0, 8192, true);
+            out.set_limit(1024 * 1024);
             decompress(
                 CompressionSettings {
                     encoding,
@@ -593,11 +592,10 @@ mod tests {
         }
         // The decompressed-size limit still refuses as the limit.
         let encoded = zlib(&large);
-        let mut compressed =
-            Buffer::new(encoded.len(), 8192, super::super::BufferKind::Receive, None);
+        let mut compressed = Buffer::new(encoded.len(), 8192, false);
         compressed.bytes.extend_from_slice(&encoded);
         let len = compressed.len();
-        let mut out = Buffer::new(0, 8192, super::super::BufferKind::Decompressed, None);
+        let mut out = Buffer::new(0, 8192, false);
         let error = decompress(
             CompressionSettings {
                 encoding: CompressionEncoding::Deflate,

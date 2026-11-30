@@ -1,4 +1,4 @@
-use super::budget::Buffer;
+use super::storage::Buffer;
 use crate::Status;
 use bytes::buf::UninitSlice;
 use bytes::{Buf, BufMut, Bytes};
@@ -50,7 +50,6 @@ impl Buf for DecodeBuf<'_> {
     fn copy_to_bytes(&mut self, len: usize) -> Bytes {
         assert!(len <= self.len);
         self.len -= len;
-        assert!(!self.buf.guarded(), "guarded decoder owns message copying");
         self.buf.bytes.copy_to_bytes(len)
     }
 }
@@ -73,15 +72,15 @@ impl EncodeBuf<'_> {
         self.buf.bytes.reserve(additional);
     }
 
-    /// Prepare space before writing in a codec that opted into buffer admission.
+    /// Prepare space before writing in a codec that opted into bounded storage.
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), Status> {
         self.buf.prepare(additional)
     }
 
     fn require_room(&self, additional: usize) {
         assert!(
-            !self.buf.guarded() || additional <= self.buf.capacity() - self.buf.len(),
-            "guarded encoder prepares its writes"
+            !self.buf.bounded() || additional <= self.buf.capacity() - self.buf.len(),
+            "bounded encoder prepares its writes"
         );
     }
 }
@@ -89,7 +88,7 @@ impl EncodeBuf<'_> {
 unsafe impl BufMut for EncodeBuf<'_> {
     #[inline]
     fn remaining_mut(&self) -> usize {
-        if self.buf.guarded() {
+        if self.buf.bounded() {
             self.buf.capacity() - self.buf.len()
         } else {
             self.buf.bytes.remaining_mut()
@@ -103,7 +102,7 @@ unsafe impl BufMut for EncodeBuf<'_> {
 
     #[inline]
     fn chunk_mut(&mut self) -> &mut UninitSlice {
-        if self.buf.guarded() && self.remaining_mut() == 0 {
+        if self.buf.bounded() && self.remaining_mut() == 0 {
             return UninitSlice::new(&mut []);
         }
         self.buf.bytes.chunk_mut()
@@ -134,11 +133,10 @@ unsafe impl BufMut for EncodeBuf<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::BufferKind;
 
     #[test]
     fn decode_buf() {
-        let mut payload = Buffer::new(100, 100, BufferKind::Receive, None);
+        let mut payload = Buffer::new(100, 100, false);
         payload.bytes.put(&vec![0u8; 50][..]);
         let mut buf = DecodeBuf::new(&mut payload, 20);
 
@@ -160,7 +158,7 @@ mod tests {
 
     #[test]
     fn encode_buf() {
-        let mut bytes = Buffer::new(100, 100, BufferKind::Send, None);
+        let mut bytes = Buffer::new(100, 100, false);
         let mut buf = EncodeBuf::new(&mut bytes);
 
         let initial = buf.remaining_mut();

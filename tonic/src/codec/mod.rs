@@ -2,15 +2,14 @@
 //!
 //! This module contains the generic `Codec`, `Encoder` and `Decoder` traits.
 
-mod budget;
 mod buffer;
 pub(crate) mod compression;
 mod decode;
 mod encode;
+mod storage;
 use crate::Status;
 use std::io;
 
-pub use self::budget::{BufferBudget, BufferKind};
 pub use self::buffer::{DecodeBuf, EncodeBuf};
 pub use self::compression::{
     CompressionEncoding, CompressionError, CompressionErrorReason, EnabledCompressionEncodings,
@@ -71,6 +70,7 @@ const DEFAULT_YIELD_THRESHOLD: usize = 32 * 1024;
 pub struct BufferSettings {
     buffer_size: usize,
     yield_threshold: usize,
+    bounded: bool,
 }
 
 impl BufferSettings {
@@ -79,7 +79,16 @@ impl BufferSettings {
         Self {
             buffer_size,
             yield_threshold,
+            bounded: false,
         }
+    }
+
+    /// Use bounded staging with the configured message limits. The encoder
+    /// must prepare each write with [`EncodeBuf::try_reserve`]. The caller
+    /// should supply bounded receive chunks to bound framing slack.
+    pub fn bounded(mut self) -> Self {
+        self.bounded = true;
+        self
     }
 }
 
@@ -88,6 +97,7 @@ impl Default for BufferSettings {
         Self {
             buffer_size: DEFAULT_CODEC_BUFFER_SIZE,
             yield_threshold: DEFAULT_YIELD_THRESHOLD,
+            bounded: false,
         }
     }
 }
@@ -136,11 +146,6 @@ pub trait Encoder {
     /// Encodes a message into the provided buffer.
     fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error>;
 
-    /// Select guarded buffer allocation and independent message storage.
-    fn buffer_budget(&self) -> Option<std::sync::Arc<dyn BufferBudget>> {
-        None
-    }
-
     /// Controls how tonic creates and expands encode buffers.
     fn buffer_settings(&self) -> BufferSettings {
         BufferSettings::default()
@@ -161,11 +166,6 @@ pub trait Decoder {
     /// is no need to get the length from the bytes, gRPC framing is handled
     /// for you.
     fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error>;
-
-    /// Select guarded buffer allocation and independent message storage.
-    fn buffer_budget(&self) -> Option<std::sync::Arc<dyn BufferBudget>> {
-        None
-    }
 
     /// Controls how tonic creates and expands decode buffers.
     fn buffer_settings(&self) -> BufferSettings {

@@ -1,8 +1,7 @@
-use super::BufferKind;
-use super::budget::Buffer;
 use super::compression::{
     CompressionEncoding, CompressionSettings, SingleMessageCompressionOverride, compress,
 };
+use super::storage::Buffer;
 use super::{BufferSettings, DEFAULT_MAX_SEND_MESSAGE_SIZE, EncodeBuf, Encoder, HEADER_SIZE};
 use crate::Status;
 use bytes::{BufMut, Bytes};
@@ -42,9 +41,8 @@ impl<T: Encoder, U: Stream> EncodedBytes<T, U> {
         max_message_size: Option<usize>,
     ) -> Self {
         let buffer_settings = encoder.buffer_settings();
-        let budget = encoder.buffer_budget();
         let floor = buffer_settings.buffer_size;
-        let buf = Buffer::new(floor, floor, BufferKind::Send, budget.clone());
+        let buf = Buffer::new(floor, floor, buffer_settings.bounded);
 
         let compression_encoding =
             if compression_override == SingleMessageCompressionOverride::Disable {
@@ -60,8 +58,7 @@ impl<T: Encoder, U: Stream> EncodedBytes<T, U> {
                 0
             },
             floor,
-            BufferKind::Uncompressed,
-            budget,
+            buffer_settings.bounded,
         );
 
         Self {
@@ -153,6 +150,15 @@ where
 {
     let offset = buf.len();
 
+    if buffer_settings.bounded {
+        let maximum = max_message_size.unwrap_or(DEFAULT_MAX_SEND_MESSAGE_SIZE);
+        let limit = offset
+            .checked_add(HEADER_SIZE)
+            .and_then(|n| n.checked_add(maximum))
+            .ok_or_else(|| Status::resource_exhausted("encode capacity overflow"))?;
+        buf.set_limit(limit);
+        uncompression_buf.set_limit(maximum);
+    }
     buf.prepare(HEADER_SIZE)?;
     unsafe {
         buf.bytes.advance_mut(HEADER_SIZE);
@@ -166,6 +172,17 @@ where
             .map_err(|err| Status::internal(format!("Error encoding: {err}")))?;
 
         let uncompressed_len = uncompression_buf.len();
+        if buffer_settings.bounded {
+            // Allow coded expansion before finish_encoding applies the wire
+            // limit. One input byte per coding overhead byte plus 8 KiB
+            // covers the gzip/zlib blocks and zstd streaming framing used here.
+            let limit = uncompressed_len
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(buffer_settings.buffer_size.max(8192)))
+                .and_then(|n| n.checked_add(buf.len()))
+                .ok_or_else(|| Status::resource_exhausted("compression capacity overflow"))?;
+            buf.set_limit(limit);
+        }
 
         compress(
             CompressionSettings {
