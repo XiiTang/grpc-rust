@@ -245,7 +245,7 @@ fn split_by_comma(s: &str) -> impl Iterator<Item = &str> {
 /// Compress `len` bytes from `decompressed_buf` into `out_buf`.
 /// buffer_size_increment is a hint to control the growth of out_buf versus the cost of resizing it.
 #[allow(unused_variables, unreachable_code)]
-pub(crate) fn compress(
+pub(super) fn compress(
     settings: CompressionSettings,
     decompressed_buf: &mut Buffer,
     out_buf: &mut Buffer,
@@ -307,7 +307,7 @@ pub(crate) fn compress(
 /// end, a stream cut short and an empty message are errors, never a message
 /// made of what was decoded before them.
 #[allow(unused_variables, unreachable_code)]
-pub(crate) fn decompress(
+pub(super) fn decompress(
     settings: CompressionSettings,
     compressed_buf: &mut Buffer,
     out_buf: &mut Buffer,

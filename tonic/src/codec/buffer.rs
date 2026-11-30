@@ -17,7 +17,7 @@ pub struct EncodeBuf<'a> {
 }
 
 impl<'a> DecodeBuf<'a> {
-    pub(crate) fn new(buf: &'a mut Buffer, len: usize) -> Self {
+    pub(super) fn new(buf: &'a mut Buffer, len: usize) -> Self {
         DecodeBuf { buf, len }
     }
 }
@@ -55,7 +55,7 @@ impl Buf for DecodeBuf<'_> {
 }
 
 impl<'a> EncodeBuf<'a> {
-    pub(crate) fn new(buf: &'a mut Buffer) -> Self {
+    pub(super) fn new(buf: &'a mut Buffer) -> Self {
         EncodeBuf { buf }
     }
 }

@@ -363,3 +363,89 @@ where
         }
     }
 }
+
+#[cfg(all(test, feature = "gzip", feature = "deflate", feature = "zstd"))]
+mod tests {
+    use super::*;
+    use bytes::Buf;
+
+    struct Raw;
+
+    impl Encoder for Raw {
+        type Item = Bytes;
+        type Error = Status;
+
+        fn buffer_settings(&self) -> BufferSettings {
+            BufferSettings::default().bounded()
+        }
+
+        fn encode(&mut self, item: Bytes, buf: &mut EncodeBuf<'_>) -> Result<(), Status> {
+            buf.try_reserve(item.len())?;
+            buf.put(item);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_batches_keep_wire_size_validation_and_exact_messages() {
+        let payload = Bytes::from(vec![b'x'; 64 * 1024]);
+        for encoding in [
+            None,
+            Some(CompressionEncoding::Gzip),
+            Some(CompressionEncoding::Deflate),
+            Some(CompressionEncoding::Zstd),
+        ] {
+            let items = tokio_stream::iter([Ok(Bytes::from_static(b"a")), Ok(payload.clone())]);
+            let mut body = std::pin::pin!(EncodeBody::new_client(
+                Raw,
+                items,
+                encoding,
+                Some(payload.len())
+            ));
+            let frame = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut bytes = frame.into_data().unwrap();
+            for input in [b"a".as_slice(), payload.as_ref()] {
+                assert_eq!(bytes.get_u8(), u8::from(encoding.is_some()));
+                let len = bytes.get_u32() as usize;
+                let coded = bytes.split_to(len);
+                if let Some(encoding) = encoding {
+                    let mut coded_buffer = Buffer::new(0, 8192, false);
+                    coded_buffer.bytes.put(coded);
+                    let mut out = Buffer::new(0, 8192, true);
+                    out.set_limit(input.len());
+                    super::super::compression::decompress(
+                        CompressionSettings {
+                            encoding,
+                            buffer_growth_interval: 8192,
+                        },
+                        &mut coded_buffer,
+                        &mut out,
+                        input.len(),
+                        len,
+                    )
+                    .unwrap();
+                    assert_eq!(&out[..], input);
+                } else {
+                    assert_eq!(coded, input);
+                }
+            }
+            assert!(bytes.is_empty());
+        }
+
+        let items = tokio_stream::iter([Ok(Bytes::from_static(b"a"))]);
+        let mut body = std::pin::pin!(EncodeBody::new_client(
+            Raw,
+            items,
+            Some(CompressionEncoding::Gzip),
+            Some(1),
+        ));
+        let failure = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(failure.code(), crate::Code::OutOfRange);
+    }
+}
