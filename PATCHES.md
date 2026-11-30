@@ -108,20 +108,26 @@ an over-window second frame. It also sends a complete v0.7 raw-block frame.
 The Program observes the framing failure without a message or a successful
 Status from the refused reply.
 
-## Optional codec buffer admission (Boundless #769)
+## Optional bounded codec staging
 
-The Boundless RawCodec opts into checks before moving any receive buffer,
-encoder batch or encoder input scratch. The receive budget can admit decoder
-state separately. The guarded codec yields an exact batch copy and has the
-decoder copy each message independently. The default codec path retains
-upstream's implicit BytesMut growth, sliced encode batches and decoded byte
-ownership. On opt-in, a failed receive admission returns a local Status before
-the allocation. Boundless preserves the typed cause in its call evidence. The
-same decompressed-size cap, complete-stream validation, frame batching, EOF,
-trailer handling and transport cancellation apply. Sending spends working and
-DATA credit already admitted by Boundless before the write answers.
+Boundless's raw gRPC codec assembles coded messages across many HTTP/2
+frames, including replayed responses. Its receive staging keeps the checked
+message length and input chunk slack. The independent inflate writer keeps
+its decoded-size limit and complete coded-input checks. The encoder stages
+one checked uncompressed input and allows compressor expansion before the
+existing coded-size check. Batching still yields at the configured threshold
+or when the source would wait. Exact batches can leave the encoder without
+pinning its larger reusable scratch.
 
-Regression coverage: Boundless's gRPC tests drive budget admission, coalesced
-and fragmented receives, compressed output limits, exact backing under HTTP/2
-backpressure, upload disposal and replay. The fork budget test checks one
-rejected move and verifies that a later admitted move keeps the unread bytes.
+This replaces the Environment callbacks introduced in Boundless #769.
+Codecs using the default settings retain upstream's implicit BytesMut growth
+and sliced batches. Upstream checks frame lengths before decoding and uses
+the same streaming boundaries. The bounded mode supplies no new error,
+retry, response ownership or cancellation policy.
+
+The bounded codec tests exercise exact wire sizes, the encoded-size
+failure, all three compressors and complete coded input. Pool run
+`rt-26747e27b45342f0a628b3009d284dfa` on macOS at `88ef57c` passed 82
+Tonic library tests. Strict Clippy had four existing style diagnostics,
+also present on the base `fcd2807`, where the removed codec interfaces
+additionally had four visibility diagnostics.
