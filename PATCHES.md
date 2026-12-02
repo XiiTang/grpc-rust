@@ -31,6 +31,10 @@ and the actual coded and inflated limit checks. Upstream source for comparison
 is `tonic/src/codec/decode.rs`, `tonic/src/status.rs` and
 `tonic/src/client/grpc.rs` at `tonic-v0.14.6`.
 
+Regression evidence on `43bccd4fe2e2e006d695c25e1986ce782f7316aa`:
+Windows pool run `rt-07ce4ce3b4524e84bbf68f3065b7b7c3`, nextest
+0.9.151, four decoder cases passed with gzip, deflate and zstd enabled.
+
 ## Fixed zstd compression dependencies (Boundless #370)
 
 Raise tonic's optional zstd dependency from 0.13 to at least 0.14.3.
