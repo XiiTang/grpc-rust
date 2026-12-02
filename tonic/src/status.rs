@@ -37,6 +37,17 @@ const ENCODING_SET: &AsciiSet = &CONTROLS
 #[derive(Clone)]
 pub struct Status(Box<StatusInner>);
 
+#[derive(Debug)]
+struct TerminalServerStatus;
+
+impl fmt::Display for TerminalServerStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("terminal gRPC server status")
+    }
+}
+
+impl Error for TerminalServerStatus {}
+
 /// Box the contents of Status to avoid large error variants
 #[derive(Clone)]
 struct StatusInner {
@@ -510,6 +521,21 @@ impl Status {
         )
     }
 
+    pub(crate) fn from_server_header_map(header_map: &HeaderMap) -> Option<Status> {
+        let mut status = Self::from_header_map(header_map)?;
+        status.set_source(Arc::new(TerminalServerStatus));
+        Some(status)
+    }
+
+    /// Whether the client selected this status from the response's terminal
+    /// headers or trailers. Codec and transport errors do not have this source.
+    pub fn is_terminal_server_status(&self) -> bool {
+        self.0
+            .source
+            .as_deref()
+            .is_some_and(|source| source.is::<TerminalServerStatus>())
+    }
+
     /// Get the gRPC `Code` of this `Status`.
     pub fn code(&self) -> Code {
         self.0.code
@@ -779,7 +805,7 @@ pub(crate) fn infer_grpc_status(
     status_code: http::StatusCode,
 ) -> Result<(), Option<Status>> {
     if let Some(trailers) = trailers {
-        if let Some(status) = Status::from_header_map(trailers) {
+        if let Some(status) = Status::from_server_header_map(trailers) {
             if status.code() == Code::Ok {
                 return Ok(());
             } else {

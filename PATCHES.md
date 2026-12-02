@@ -5,6 +5,32 @@ Based on upstream `tonic-v0.14.6`
 The default `master` branch mirrors grpc/grpc-rust; Boundless pins patches
 from the `boundless` branch after review.
 
+## Terminal response provenance, message boundaries and receive limits
+
+Boundless #1198, #1205, #1207, #1357, #1360 and #1430 distinguish a status
+received from the server from a codec or transport failure with the same code.
+Tonic 0.14.6 also accepts a trailer frame without checking its pending message,
+and its native EOF check only checks for buffered bytes. A consumed nonzero
+prefix with no payload can therefore leave an empty buffer at an incomplete
+boundary. The prefix and inflate limits both returned only a status code and
+display text.
+
+`StreamingInner::check_message_boundary` runs at a trailer frame or native
+EOF, before choosing the terminal status. It retains request cancellation
+handling and the existing limit and compression algorithms. The codec exposes
+typed causes for an incomplete frame, an announced coded size beyond its cap,
+and output exceeding its inflate cap. The last carries the configured cap
+because the decoder has no exact total size. Only the client terminal-head and
+trailer inference sites mark an actual server status. Successful inference also
+records that fact on the stream so a client can distinguish it from missing
+status without interpreting a display string.
+
+The decoder fixtures exercise both partial framing states at both end paths,
+terminal status provenance when the message decoder changes its numeric code,
+and the actual coded and inflated limit checks. Upstream source for comparison
+is `tonic/src/codec/decode.rs`, `tonic/src/status.rs` and
+`tonic/src/client/grpc.rs` at `tonic-v0.14.6`.
+
 ## Fixed zstd compression dependencies (Boundless #370)
 
 Raise tonic's optional zstd dependency from 0.13 to at least 0.14.3.

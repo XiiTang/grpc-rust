@@ -336,7 +336,7 @@ impl<T> Grpc<T> {
         )?;
 
         let status_code = response.status();
-        let trailers_only_status = Status::from_header_map(response.headers());
+        let trailers_only_status = Status::from_server_header_map(response.headers());
 
         // We do not need to check for trailers if the `grpc-status` header is present
         // with a valid code.
@@ -360,7 +360,7 @@ impl<T> Grpc<T> {
                     self.config.max_decoding_message_size,
                 )
             } else {
-                Streaming::new_empty(decoder, body)
+                Streaming::new_empty(decoder, body).with_terminal_server_status()
             }
         });
 

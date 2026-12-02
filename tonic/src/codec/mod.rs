@@ -14,7 +14,7 @@ pub use self::buffer::{DecodeBuf, EncodeBuf};
 pub use self::compression::{
     CompressionEncoding, CompressionError, CompressionErrorReason, EnabledCompressionEncodings,
 };
-pub use self::decode::Streaming;
+pub use self::decode::{DecodeFailure, Streaming};
 pub use self::encode::EncodeBody;
 
 // Doc hidden since this is used in a test in another crate, we can expose this publically later
