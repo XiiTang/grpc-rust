@@ -31,6 +31,24 @@ and the actual coded and inflated limit checks. Upstream source for comparison
 is `tonic/src/codec/decode.rs`, `tonic/src/status.rs` and
 `tonic/src/client/grpc.rs` at `tonic-v0.14.6`.
 
+Tonic v0.14.9 still checks only buffered bytes at native EOF and accepts
+trailers before checking the message state. The upstream default branch
+has the same decoder at `cb8916a0d0bc8b741a4127872f16b41a92ece8a7`.
+[Upstream decoder](https://github.com/grpc/grpc-rust/blob/4c0f455c264fe2ec9f9ab5d0cc7fd2824d5daf70/tonic/src/codec/decode.rs#L280-L329)
+
+The incomplete-message framing fix is tracked upstream and the issue is open.
+Retire this part of the patch when a stable Tonic release checks both message
+boundaries. [grpc/grpc-rust #3093](https://github.com/grpc/grpc-rust/issues/3093)
+
+The fork requires an empty buffer and
+`State::ReadHeader` at both boundaries. An incomplete message returns one
+`Internal` error before response status inference. Request-side cancellation
+still ends the request stream without a decoding error. Other native body
+errors still retain their original status. Complete messages and normal
+terminal status inference use the upstream paths. Boundless reads the
+structured decoder cause and server status provenance in
+`src/protocols/grpc/call.rs` and `src/protocols/grpc/transport.rs`.
+
 Regression evidence on `43bccd4fe2e2e006d695c25e1986ce782f7316aa`:
 Windows pool run `rt-07ce4ce3b4524e84bbf68f3065b7b7c3`, nextest
 0.9.151, four decoder cases passed with gzip, deflate and zstd enabled.
@@ -44,9 +62,9 @@ The fixed line permits zstd-safe 8.2.0 and zstd-sys 2.1.2, which fixes
 RUSTSEC-2026-0410. Boundless uses tonic's zstd request and response compression,
 so disabling the feature would remove an existing capability.
 
-Upstream's latest stable release is still 0.14.6. Upstream `master` at
-`dccf644db0d90ebcbb503804050cdfd1166c2bd6` still requires zstd 0.13.0.
-Retire this patch when a compatible upstream release requires the fixed line.
+Upstream `tonic-v0.14.6`, the current fork base, requires zstd 0.13.0.
+`tonic-v0.14.9` requires 0.14.3. Drop this patch when updating the fork
+to that release or later.
 
 The existing codec remains the single framing/compression checkpoint. Its
 private compression functions use zstd's stream Encoder and Decoder; no API
