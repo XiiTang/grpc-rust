@@ -14,6 +14,27 @@ use std::{
 };
 use tokio_stream::{Stream, StreamExt, adapters::Fuse};
 
+/// An encoded message exceeded the configured outgoing payload limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncodedSizeExceeded {
+    /// The configured byte limit.
+    pub maximum: usize,
+    /// The encoded payload length, excluding the gRPC prefix.
+    pub observed: usize,
+}
+
+impl std::fmt::Display for EncodedSizeExceeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "encoded message size {} exceeds {}",
+            self.observed, self.maximum
+        )
+    }
+}
+
+impl std::error::Error for EncodedSizeExceeded {}
+
 /// Combinator for efficient encoding of messages into reasonably sized buffers.
 /// EncodedBytes encodes ready messages from its delegate stream into a BytesMut,
 /// splitting off and yielding a buffer when either:
@@ -216,9 +237,14 @@ fn finish_encoding(
     let len = buf.len() - HEADER_SIZE;
     let limit = max_message_size.unwrap_or(DEFAULT_MAX_SEND_MESSAGE_SIZE);
     if len > limit {
-        return Err(Status::out_of_range(format!(
+        let mut status = Status::out_of_range(format!(
             "Error, encoded message length too large: found {len} bytes, the limit is: {limit} bytes"
-        )));
+        ));
+        status.set_source(std::sync::Arc::new(EncodedSizeExceeded {
+            maximum: limit,
+            observed: len,
+        }));
+        return Err(status);
     }
 
     if len > u32::MAX as usize {
@@ -233,6 +259,22 @@ fn finish_encoding(
     }
 
     Ok(())
+}
+
+#[test]
+fn an_oversize_coded_payload_keeps_the_measured_lengths() {
+    use std::error::Error as _;
+    let mut buffer = [0; HEADER_SIZE + 23];
+    let status = finish_encoding(None, Some(3), &mut buffer).unwrap_err();
+    assert_eq!(status.code(), crate::Code::OutOfRange);
+    assert_eq!(
+        status.source().and_then(|error| error.downcast_ref()),
+        Some(&EncodedSizeExceeded {
+            maximum: 3,
+            observed: 23,
+        }),
+    );
+    assert_eq!(buffer[..HEADER_SIZE], [0; HEADER_SIZE]);
 }
 
 #[derive(Debug)]
