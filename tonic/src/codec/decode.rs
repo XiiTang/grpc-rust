@@ -23,21 +23,66 @@
  */
 
 use super::compression::{CompressionEncoding, CompressionSettings, decompress};
+use super::storage::{Buffer, append};
 use super::{BufferSettings, DEFAULT_MAX_RECV_MESSAGE_SIZE, DecodeBuf, Decoder, HEADER_SIZE};
 use crate::{Code, Status, body::Body, metadata::MetadataMap};
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::Buf;
 use http::{HeaderMap, StatusCode};
 use http_body::Body as HttpBody;
 use http_body_util::BodyExt;
 use std::{
     fmt, future,
     pin::Pin,
+    sync::Arc,
     task::ready,
     task::{Context, Poll},
 };
 use sync_wrapper::SyncWrapper;
 use tokio_stream::Stream;
 use tracing::{debug, trace};
+
+/// A failure established by the native message decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeFailure {
+    /// The transport ended a message before its prefix or payload completed.
+    Truncated,
+    /// The message prefix announced a coded length above the configured cap.
+    CodedSize {
+        /// The configured byte cap.
+        maximum: usize,
+        /// The byte length in the message prefix.
+        observed: usize,
+    },
+    /// At least one byte beyond the configured cap was produced during inflate.
+    InflatedSize {
+        /// The configured byte cap.
+        maximum: usize,
+    },
+}
+
+impl fmt::Display for DecodeFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated => formatter.write_str("truncated gRPC message"),
+            Self::CodedSize { maximum, observed } => {
+                write!(
+                    formatter,
+                    "gRPC coded message size {observed} exceeds {maximum}"
+                )
+            }
+            Self::InflatedSize { maximum } => {
+                write!(formatter, "gRPC inflated message exceeds {maximum} bytes")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DecodeFailure {}
+
+fn decoder_failure(mut status: Status, cause: DecodeFailure) -> Status {
+    status.set_source(Arc::new(cause));
+    status
+}
 
 /// Streaming requests and responses.
 ///
@@ -52,11 +97,13 @@ struct StreamingInner {
     body: SyncWrapper<Body>,
     state: State,
     direction: Direction,
-    buf: BytesMut,
+    buf: Buffer,
     trailers: Option<HeaderMap>,
-    decompress_buf: BytesMut,
+    decompress_buf: Buffer,
+    receive_high: (usize, usize),
     encoding: Option<CompressionEncoding>,
     max_message_size: Option<usize>,
+    terminal_server_status: bool,
 }
 
 impl<T> Unpin for Streaming<T> {}
@@ -146,7 +193,8 @@ impl<T> Streaming<T> {
         B::Error: Into<crate::BoxError>,
         D: Decoder<Item = T, Error = Status> + Send + 'static,
     {
-        let buffer_size = decoder.buffer_settings().buffer_size;
+        let settings = decoder.buffer_settings();
+        let buffer_size = settings.buffer_size;
         Self {
             decoder: SyncWrapper::new(Box::new(decoder)),
             inner: StreamingInner {
@@ -158,17 +206,32 @@ impl<T> Streaming<T> {
                 )),
                 state: State::ReadHeader,
                 direction,
-                buf: BytesMut::with_capacity(buffer_size),
+                buf: Buffer::new(buffer_size, buffer_size, settings.bounded),
                 trailers: None,
-                decompress_buf: BytesMut::new(),
+                decompress_buf: Buffer::new(0, buffer_size, settings.bounded),
+                receive_high: (0, 0),
                 encoding,
                 max_message_size,
+                terminal_server_status: false,
             },
         }
     }
 }
 
 impl StreamingInner {
+    fn receive_limit(&mut self) -> Result<(), Status> {
+        if self.buf.bounded() {
+            let limit = self
+                .receive_high
+                .0
+                .checked_add(self.receive_high.1)
+                .and_then(|n| n.checked_add(HEADER_SIZE))
+                .ok_or_else(|| Status::resource_exhausted("receive capacity overflow"))?;
+            self.buf.set_limit(limit);
+        }
+        Ok(())
+    }
+
     fn decode_chunk(
         &mut self,
         buffer_settings: BufferSettings,
@@ -178,7 +241,7 @@ impl StreamingInner {
                 return Ok(None);
             }
 
-            let compression_encoding = match self.buf.get_u8() {
+            let compression_encoding = match self.buf.bytes.get_u8() {
                 0 => None,
                 1 => {
                     {
@@ -210,17 +273,27 @@ impl StreamingInner {
                 }
             };
 
-            let len = self.buf.get_u32() as usize;
+            let len = self.buf.bytes.get_u32() as usize;
             let limit = self
                 .max_message_size
                 .unwrap_or(DEFAULT_MAX_RECV_MESSAGE_SIZE);
             if len > limit {
-                return Err(Status::out_of_range(format!(
-                    "Error, decoded message length too large: found {len} bytes, the limit is: {limit} bytes"
-                )));
+                return Err(decoder_failure(
+                    Status::out_of_range(format!(
+                        "Error, decoded message length too large: found {len} bytes, the limit is: {limit} bytes"
+                    )),
+                    DecodeFailure::CodedSize {
+                        maximum: limit,
+                        observed: len,
+                    },
+                ));
             }
 
-            self.buf.reserve(len);
+            self.receive_high.0 = self.receive_high.0.max(len);
+            self.receive_limit()?;
+            if !self.buf.bounded() {
+                self.buf.prepare(len)?;
+            }
 
             self.state = State::ReadBody {
                 compression: compression_encoding,
@@ -236,11 +309,11 @@ impl StreamingInner {
             }
 
             let decode_buf = if let Some(encoding) = compression {
-                self.decompress_buf.clear();
+                self.decompress_buf.bytes.clear();
                 let limit = self
                     .max_message_size
                     .unwrap_or(DEFAULT_MAX_RECV_MESSAGE_SIZE);
-                let limited_out_buf = (&mut self.decompress_buf).limit(limit);
+                self.decompress_buf.set_limit(limit);
 
                 if let Err(err) = decompress(
                     CompressionSettings {
@@ -248,13 +321,17 @@ impl StreamingInner {
                         buffer_growth_interval: buffer_settings.buffer_size,
                     },
                     &mut self.buf,
-                    limited_out_buf,
+                    &mut self.decompress_buf,
+                    limit,
                     len,
                 ) {
                     if matches!(err.kind(), std::io::ErrorKind::WriteZero) {
-                        return Err(Status::resource_exhausted(format!(
-                            "Error decompressing: size limit, of {limit} bytes, exceeded while decompressing message"
-                        )));
+                        return Err(decoder_failure(
+                            Status::resource_exhausted(format!(
+                                "Error decompressing: size limit, of {limit} bytes, exceeded while decompressing message"
+                            )),
+                            DecodeFailure::InflatedSize { maximum: limit },
+                        ));
                     }
                     let message = if let Direction::Response(status) = self.direction {
                         format!(
@@ -291,20 +368,18 @@ impl StreamingInner {
                 return Poll::Ready(Err(status));
             }
             None => {
-                // FIXME: improve buf usage.
-                return Poll::Ready(if self.buf.has_remaining() {
-                    trace!("unexpected EOF decoding stream, state: {:?}", self.state);
-                    Err(Status::internal("Unexpected EOF decoding stream."))
-                } else {
-                    Ok(None)
-                });
+                return Poll::Ready(self.check_message_boundary().map(|()| None));
             }
         };
 
         Poll::Ready(if frame.is_data() {
-            self.buf.put(frame.into_data().unwrap());
+            let bytes = frame.into_data().unwrap();
+            self.receive_high.1 = self.receive_high.1.max(bytes.len());
+            self.receive_limit()?;
+            append(&mut self.buf, bytes)?;
             Ok(Some(()))
         } else if frame.is_trailers() {
+            self.check_message_boundary()?;
             if let Some(trailers) = &mut self.trailers {
                 trailers.extend(frame.into_trailers().unwrap());
             } else {
@@ -317,20 +392,47 @@ impl StreamingInner {
         })
     }
 
+    fn check_message_boundary(&mut self) -> Result<(), Status> {
+        if matches!(self.state, State::ReadHeader) && !self.buf.has_remaining() {
+            return Ok(());
+        }
+        trace!("unexpected EOF decoding stream, state: {:?}", self.state);
+        self.state = State::Error(None);
+        Err(decoder_failure(
+            Status::internal("Unexpected EOF decoding stream."),
+            DecodeFailure::Truncated,
+        ))
+    }
+
     fn response(&mut self) -> Result<(), Status> {
-        if let Direction::Response(status) = self.direction
-            && let Err(Some(e)) = crate::status::infer_grpc_status(self.trailers.as_ref(), status)
-        {
-            // If the trailers contain a grpc-status, then we should return that as the error
-            // and otherwise stop the stream (by taking the error state)
-            self.trailers.take();
-            return Err(e);
+        if let Direction::Response(status) = self.direction {
+            self.terminal_server_status = self
+                .trailers
+                .as_ref()
+                .is_some_and(|fields| fields.contains_key(Status::GRPC_STATUS));
+            if let Err(Some(e)) = crate::status::infer_grpc_status(self.trailers.as_ref(), status) {
+                // If the trailers contain a grpc-status, then we should return that as the error
+                // and otherwise stop the stream (by taking the error state)
+                self.trailers.take();
+                return Err(e);
+            }
         }
         Ok(())
     }
 }
 
 impl<T> Streaming<T> {
+    pub(crate) fn with_terminal_server_status(mut self) -> Self {
+        self.inner.terminal_server_status = true;
+        self
+    }
+
+    /// Whether the stream reached the received server status after completing
+    /// message framing. This includes an OK trailers-only response.
+    pub fn terminal_server_status_received(&self) -> bool {
+        self.inner.terminal_server_status
+    }
+
     /// Fetch the next message from this stream.
     ///
     /// # Return value
@@ -453,3 +555,130 @@ impl<T> fmt::Debug for Streaming<T> {
 
 #[cfg(test)]
 static_assertions::assert_impl_all!(Streaming<()>: Send, Sync);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use http_body::Frame;
+    use http_body_util::StreamBody;
+    use std::error::Error as _;
+
+    struct BytesDecoder;
+    impl Decoder for BytesDecoder {
+        type Item = Bytes;
+        type Error = Status;
+
+        fn decode(&mut self, data: &mut DecodeBuf<'_>) -> Result<Option<Bytes>, Status> {
+            Ok(Some(data.copy_to_bytes(data.remaining())))
+        }
+    }
+
+    fn response(
+        frames: Vec<Frame<Bytes>>,
+        encoding: Option<CompressionEncoding>,
+        maximum: usize,
+    ) -> Streaming<Bytes> {
+        let body = StreamBody::new(tokio_stream::iter(
+            frames.into_iter().map(Ok::<Frame<Bytes>, std::io::Error>),
+        ));
+        Streaming::new_response(BytesDecoder, body, StatusCode::OK, encoding, Some(maximum))
+    }
+
+    fn trailers(code: &'static str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(Status::GRPC_STATUS, http::HeaderValue::from_static(code));
+        headers
+    }
+
+    fn expect_decode_failure(error: Status, expected: DecodeFailure) {
+        assert_eq!(
+            error.source().and_then(|source| source.downcast_ref()),
+            Some(&expected),
+        );
+        assert!(!error.is_terminal_server_status());
+    }
+
+    #[tokio::test]
+    async fn eof_and_trailers_require_a_complete_prefix_and_payload() {
+        for partial in [&[0, 0][..], &[0, 0, 0, 0, 1][..]] {
+            for with_trailers in [false, true] {
+                let mut frames = vec![Frame::data(Bytes::copy_from_slice(partial))];
+                if with_trailers {
+                    frames.push(Frame::trailers(trailers("0")));
+                }
+                let mut stream = response(frames, None, 256);
+                expect_decode_failure(
+                    stream.message().await.unwrap_err(),
+                    DecodeFailure::Truncated,
+                );
+                assert!(!stream.terminal_server_status_received());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn checked_message_boundary_keeps_the_terminal_status_provenance() {
+        let data = Frame::data(Bytes::from_static(&[0, 0, 0, 0, 1, b'x']));
+        let mut stream = response(vec![data, Frame::trailers(trailers("0"))], None, 256);
+        assert_eq!(stream.message().await.unwrap().unwrap(), b"x"[..]);
+        assert!(!stream.terminal_server_status_received());
+        assert!(stream.message().await.unwrap().is_none());
+        assert!(stream.terminal_server_status_received());
+
+        let mut malformed_message = trailers("2");
+        malformed_message.insert(Status::GRPC_MESSAGE, http::HeaderValue::from_static("%FF"));
+        let mut stream = response(vec![Frame::trailers(malformed_message)], None, 256);
+        assert!(
+            stream
+                .message()
+                .await
+                .unwrap_err()
+                .is_terminal_server_status()
+        );
+
+        let mut stream = response(Vec::new(), None, 256);
+        assert!(
+            !stream
+                .message()
+                .await
+                .unwrap_err()
+                .is_terminal_server_status()
+        );
+    }
+
+    #[tokio::test]
+    async fn coded_size_failure_has_the_announced_bytes() {
+        let data = Frame::data(Bytes::from_static(&[0, 0, 0, 0, 5]));
+        let mut stream = response(vec![data], None, 4);
+        expect_decode_failure(
+            stream.message().await.unwrap_err(),
+            DecodeFailure::CodedSize {
+                maximum: 4,
+                observed: 5,
+            },
+        );
+    }
+
+    #[cfg(feature = "gzip")]
+    #[tokio::test]
+    async fn inflate_size_failure_has_the_configured_cap() {
+        use std::io::Write as _;
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(&[0; 512]).unwrap();
+        let coded = gzip.finish().unwrap();
+        assert!(coded.len() < 256);
+        let mut data = vec![1];
+        data.extend_from_slice(&(coded.len() as u32).to_be_bytes());
+        data.extend(coded);
+        let mut stream = response(
+            vec![Frame::data(Bytes::from(data))],
+            Some(CompressionEncoding::Gzip),
+            256,
+        );
+        expect_decode_failure(
+            stream.message().await.unwrap_err(),
+            DecodeFailure::InflatedSize { maximum: 256 },
+        );
+    }
+}

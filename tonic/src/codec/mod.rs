@@ -30,12 +30,15 @@ mod buffer;
 pub(crate) mod compression;
 mod decode;
 mod encode;
+mod storage;
 use crate::Status;
 use std::io;
 
 pub use self::buffer::{DecodeBuf, EncodeBuf};
-pub use self::compression::{CompressionEncoding, EnabledCompressionEncodings};
-pub use self::decode::Streaming;
+pub use self::compression::{
+    CompressionEncoding, CompressionError, CompressionErrorReason, EnabledCompressionEncodings,
+};
+pub use self::decode::{DecodeFailure, Streaming};
 pub use self::encode::EncodeBody;
 
 // Doc hidden since this is used in a test in another crate, we can expose this publically later
@@ -91,6 +94,7 @@ const DEFAULT_YIELD_THRESHOLD: usize = 32 * 1024;
 pub struct BufferSettings {
     buffer_size: usize,
     yield_threshold: usize,
+    bounded: bool,
 }
 
 impl BufferSettings {
@@ -99,7 +103,16 @@ impl BufferSettings {
         Self {
             buffer_size,
             yield_threshold,
+            bounded: false,
         }
+    }
+
+    /// Use bounded staging with the configured message limits. The encoder
+    /// must prepare each write with [`EncodeBuf::try_reserve`]. The caller
+    /// should supply bounded receive chunks to bound framing slack.
+    pub fn bounded(mut self) -> Self {
+        self.bounded = true;
+        self
     }
 }
 
@@ -108,6 +121,7 @@ impl Default for BufferSettings {
         Self {
             buffer_size: DEFAULT_CODEC_BUFFER_SIZE,
             yield_threshold: DEFAULT_YIELD_THRESHOLD,
+            bounded: false,
         }
     }
 }

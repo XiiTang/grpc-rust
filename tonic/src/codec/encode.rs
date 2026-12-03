@@ -25,9 +25,10 @@
 use super::compression::{
     CompressionEncoding, CompressionSettings, SingleMessageCompressionOverride, compress,
 };
+use super::storage::Buffer;
 use super::{BufferSettings, DEFAULT_MAX_SEND_MESSAGE_SIZE, EncodeBuf, Encoder, HEADER_SIZE};
 use crate::Status;
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{BufMut, Bytes};
 #[cfg(feature = "h2")]
 use h2::{Error as H2Error, Reason as H2Reason};
 use http::HeaderMap;
@@ -53,8 +54,8 @@ struct EncodedBytes<T, U> {
     encoder: T,
     compression_encoding: Option<CompressionEncoding>,
     max_message_size: Option<usize>,
-    buf: BytesMut,
-    uncompression_buf: BytesMut,
+    buf: Buffer,
+    uncompression_buf: Buffer,
     error: Option<Status>,
 }
 
@@ -67,7 +68,8 @@ impl<T: Encoder, U: Stream> EncodedBytes<T, U> {
         max_message_size: Option<usize>,
     ) -> Self {
         let buffer_settings = encoder.buffer_settings();
-        let buf = BytesMut::with_capacity(buffer_settings.buffer_size);
+        let floor = buffer_settings.buffer_size;
+        let buf = Buffer::new(floor, floor, buffer_settings.bounded);
 
         let compression_encoding =
             if compression_override == SingleMessageCompressionOverride::Disable {
@@ -76,11 +78,15 @@ impl<T: Encoder, U: Stream> EncodedBytes<T, U> {
                 compression_encoding
             };
 
-        let uncompression_buf = if compression_encoding.is_some() {
-            BytesMut::with_capacity(buffer_settings.buffer_size)
-        } else {
-            BytesMut::new()
-        };
+        let uncompression_buf = Buffer::new(
+            if compression_encoding.is_some() {
+                floor
+            } else {
+                0
+            },
+            floor,
+            buffer_settings.bounded,
+        );
 
         Self {
             source: source.fuse(),
@@ -126,7 +132,7 @@ where
                     return Poll::Ready(None);
                 }
                 Poll::Pending | Poll::Ready(None) => {
-                    return Poll::Ready(Some(Ok(buf.split_to(buf.len()).freeze())));
+                    return Poll::Ready(Some(Ok(buf.take_batch())));
                 }
                 Poll::Ready(Some(Ok(item))) => {
                     if let Err(status) = encode_item(
@@ -142,7 +148,7 @@ where
                     }
 
                     if buf.len() >= buffer_settings.yield_threshold {
-                        return Poll::Ready(Some(Ok(buf.split_to(buf.len()).freeze())));
+                        return Poll::Ready(Some(Ok(buf.take_batch())));
                     }
                 }
                 Poll::Ready(Some(Err(status))) => {
@@ -150,7 +156,7 @@ where
                         return Poll::Ready(Some(Err(status)));
                     }
                     *error = Some(status);
-                    return Poll::Ready(Some(Ok(buf.split_to(buf.len()).freeze())));
+                    return Poll::Ready(Some(Ok(buf.take_batch())));
                 }
             }
         }
@@ -159,8 +165,8 @@ where
 
 fn encode_item<T>(
     encoder: &mut T,
-    buf: &mut BytesMut,
-    uncompression_buf: &mut BytesMut,
+    buf: &mut Buffer,
+    uncompression_buf: &mut Buffer,
     compression_encoding: Option<CompressionEncoding>,
     max_message_size: Option<usize>,
     buffer_settings: BufferSettings,
@@ -171,17 +177,37 @@ where
 {
     let offset = buf.len();
 
-    buf.reserve(HEADER_SIZE);
-    buf.put_slice(&[0u8; HEADER_SIZE]);
+    if buffer_settings.bounded {
+        let maximum = max_message_size.unwrap_or(DEFAULT_MAX_SEND_MESSAGE_SIZE);
+        let limit = offset
+            .checked_add(HEADER_SIZE)
+            .and_then(|n| n.checked_add(maximum))
+            .ok_or_else(|| Status::resource_exhausted("encode capacity overflow"))?;
+        buf.set_limit(limit);
+        uncompression_buf.set_limit(maximum);
+    }
+    buf.prepare(HEADER_SIZE)?;
+    buf.bytes.put_slice(&[0u8; HEADER_SIZE]);
 
     if let Some(encoding) = compression_encoding {
-        uncompression_buf.clear();
+        uncompression_buf.bytes.clear();
 
         encoder
             .encode(item, &mut EncodeBuf::new(uncompression_buf))
             .map_err(|err| Status::internal(format!("Error encoding: {err}")))?;
 
         let uncompressed_len = uncompression_buf.len();
+        if buffer_settings.bounded {
+            // Allow coded expansion before finish_encoding applies the wire
+            // limit. One input byte per coding overhead byte plus 8 KiB
+            // covers the gzip/zlib blocks and zstd streaming framing used here.
+            let limit = uncompressed_len
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(buffer_settings.buffer_size.max(8192)))
+                .and_then(|n| n.checked_add(buf.len()))
+                .ok_or_else(|| Status::resource_exhausted("compression capacity overflow"))?;
+            buf.set_limit(limit);
+        }
 
         compress(
             CompressionSettings {
@@ -200,7 +226,11 @@ where
     }
 
     // now that we know length, we can write the header
-    finish_encoding(compression_encoding, max_message_size, &mut buf[offset..])
+    finish_encoding(
+        compression_encoding,
+        max_message_size,
+        &mut buf.bytes[offset..],
+    )
 }
 
 fn finish_encoding(
@@ -399,7 +429,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+mod panic_tests {
     use super::*;
     use std::panic::catch_unwind;
 
@@ -421,8 +451,8 @@ mod tests {
     #[test]
     fn encode_item_exception_safety_on_panic() {
         let mut encoder = PanickingEncoder;
-        let mut buf = BytesMut::new();
-        let mut uncompression_buf = BytesMut::new();
+        let mut buf = Buffer::new(0, 8192, false);
+        let mut uncompression_buf = Buffer::new(0, 8192, false);
 
         let result = catch_unwind(std::panic::AssertUnwindSafe(|| {
             encode_item(
@@ -448,5 +478,91 @@ mod tests {
             &[0u8; HEADER_SIZE],
             "Buffer must contain only initialized zero bytes."
         );
+    }
+}
+
+#[cfg(all(test, feature = "gzip", feature = "deflate", feature = "zstd"))]
+mod tests {
+    use super::*;
+    use bytes::Buf;
+
+    struct Raw;
+
+    impl Encoder for Raw {
+        type Item = Bytes;
+        type Error = Status;
+
+        fn buffer_settings(&self) -> BufferSettings {
+            BufferSettings::default().bounded()
+        }
+
+        fn encode(&mut self, item: Bytes, buf: &mut EncodeBuf<'_>) -> Result<(), Status> {
+            buf.try_reserve(item.len())?;
+            buf.put(item);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_batches_keep_wire_size_validation_and_exact_messages() {
+        let payload = Bytes::from(vec![b'x'; 64 * 1024]);
+        for encoding in [
+            None,
+            Some(CompressionEncoding::Gzip),
+            Some(CompressionEncoding::Deflate),
+            Some(CompressionEncoding::Zstd),
+        ] {
+            let items = tokio_stream::iter([Ok(Bytes::from_static(b"a")), Ok(payload.clone())]);
+            let mut body = std::pin::pin!(EncodeBody::new_client(
+                Raw,
+                items,
+                encoding,
+                Some(payload.len())
+            ));
+            let frame = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut bytes = frame.into_data().unwrap();
+            for input in [b"a".as_slice(), payload.as_ref()] {
+                assert_eq!(bytes.get_u8(), u8::from(encoding.is_some()));
+                let len = bytes.get_u32() as usize;
+                let coded = bytes.split_to(len);
+                if let Some(encoding) = encoding {
+                    let mut coded_buffer = Buffer::new(0, 8192, false);
+                    coded_buffer.bytes.put(coded);
+                    let mut out = Buffer::new(0, 8192, true);
+                    out.set_limit(input.len());
+                    super::super::compression::decompress(
+                        CompressionSettings {
+                            encoding,
+                            buffer_growth_interval: 8192,
+                        },
+                        &mut coded_buffer,
+                        &mut out,
+                        input.len(),
+                        len,
+                    )
+                    .unwrap();
+                    assert_eq!(&out[..], input);
+                } else {
+                    assert_eq!(coded, input);
+                }
+            }
+            assert!(bytes.is_empty());
+        }
+
+        let items = tokio_stream::iter([Ok(Bytes::from_static(b"a"))]);
+        let mut body = std::pin::pin!(EncodeBody::new_client(
+            Raw,
+            items,
+            Some(CompressionEncoding::Gzip),
+            Some(1),
+        ));
+        let failure = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(failure.code(), crate::Code::OutOfRange);
     }
 }

@@ -22,18 +22,56 @@
  *
  */
 
+use super::storage::{Buffer, Output};
 use crate::{Status, metadata::MetadataValue};
 use bytes::{Buf, BufMut, BytesMut};
-#[cfg(feature = "gzip")]
-use flate2::read::{GzDecoder, GzEncoder};
 #[cfg(feature = "deflate")]
-use flate2::read::{ZlibDecoder, ZlibEncoder};
-use std::{borrow::Cow, fmt};
+use flate2::read::ZlibEncoder;
+#[cfg(feature = "gzip")]
+use flate2::read::{GzEncoder, MultiGzDecoder};
+use std::{fmt, sync::Arc};
 #[cfg(feature = "zstd")]
 use zstd::stream::read::{Decoder, Encoder};
 
 pub(crate) const ENCODING_HEADER: &str = "grpc-encoding";
 pub(crate) const ACCEPT_ENCODING_HEADER: &str = "grpc-accept-encoding";
+
+/// Why a received compression header was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompressionErrorReason {
+    /// The encoding is unknown or is not enabled for this call.
+    Unsupported,
+}
+
+/// A compression-header refusal, available through [`Status`]'s error source.
+///
+/// The codec alone constructs this error after applying the call's enabled
+/// encodings. Consumers can read the wire bytes without parsing status text.
+#[derive(Clone, Debug)]
+pub struct CompressionError {
+    received: http::HeaderValue,
+    reason: CompressionErrorReason,
+}
+
+impl CompressionError {
+    /// The first received `grpc-encoding` header value, as wire bytes.
+    pub fn received(&self) -> &[u8] {
+        self.received.as_bytes()
+    }
+
+    /// The codec's reason for refusing the header.
+    pub fn reason(&self) -> CompressionErrorReason {
+        self.reason
+    }
+}
+
+impl fmt::Display for CompressionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Compression rejected")
+    }
+}
+
+impl std::error::Error for CompressionError {}
 
 /// Struct used to configure which encodings are enabled on a server or channel.
 ///
@@ -180,15 +218,19 @@ impl CompressionEncoding {
                 Ok(Some(CompressionEncoding::Zstd))
             }
             b"identity" => Ok(None),
-            other => {
-                let other = match std::str::from_utf8(other) {
-                    Ok(s) => Cow::Borrowed(s),
-                    Err(_) => Cow::Owned(format!("{other:?}")),
+            _ => {
+                let error = CompressionError {
+                    received: header_value.clone(),
+                    reason: CompressionErrorReason::Unsupported,
                 };
-
-                let mut status = Status::unimplemented(format!(
-                    "Content is compressed with `{other}` which isn't supported"
-                ));
+                let message = match std::str::from_utf8(error.received()) {
+                    Ok(value) => {
+                        format!("Content is compressed with `{value}` which isn't supported")
+                    }
+                    Err(_) => error.to_string(),
+                };
+                let mut status = Status::unimplemented(message);
+                status.set_source(Arc::new(error));
 
                 let header_value = enabled_encodings
                     .into_accept_encoding_header_value()
@@ -233,18 +275,21 @@ fn split_by_comma(s: &str) -> impl Iterator<Item = &str> {
 /// Compress `len` bytes from `decompressed_buf` into `out_buf`.
 /// buffer_size_increment is a hint to control the growth of out_buf versus the cost of resizing it.
 #[allow(unused_variables, unreachable_code)]
-pub(crate) fn compress(
+pub(super) fn compress(
     settings: CompressionSettings,
-    decompressed_buf: &mut BytesMut,
-    out_buf: &mut BytesMut,
+    decompressed_buf: &mut Buffer,
+    out_buf: &mut Buffer,
     len: usize,
 ) -> Result<(), std::io::Error> {
     let buffer_growth_interval = settings.buffer_growth_interval;
-    let capacity = ((len / buffer_growth_interval) + 1) * buffer_growth_interval;
-    out_buf.reserve(capacity);
+    let capacity = (len / buffer_growth_interval)
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(buffer_growth_interval))
+        .ok_or_else(|| std::io::Error::other("compression capacity overflow"))?;
+    out_buf.prepare(capacity).map_err(std::io::Error::other)?;
 
     #[cfg(any(feature = "gzip", feature = "deflate", feature = "zstd"))]
-    let mut out_writer = out_buf.writer();
+    let mut out_writer = Output(out_buf, usize::MAX);
 
     match settings.encoding {
         #[cfg(feature = "gzip")]
@@ -276,51 +321,146 @@ pub(crate) fn compress(
         }
     }
 
-    decompressed_buf.advance(len);
+    if decompressed_buf.bounded() {
+        decompressed_buf.bytes.clear();
+    } else {
+        decompressed_buf.bytes.advance(len);
+    }
 
     Ok(())
 }
 
 /// Decompress `len` bytes from `compressed_buf` into `out_buf`.
+///
+/// The `len` bytes must be complete coded data, used exactly: gzip members or
+/// zstd frames in sequence, or one zlib stream for deflate. Bytes after the
+/// end, a stream cut short and an empty message are errors, never a message
+/// made of what was decoded before them.
 #[allow(unused_variables, unreachable_code)]
-pub(crate) fn decompress(
+pub(super) fn decompress(
     settings: CompressionSettings,
-    compressed_buf: &mut BytesMut,
-    mut out_buf: bytes::buf::Limit<&mut BytesMut>,
+    compressed_buf: &mut Buffer,
+    out_buf: &mut Buffer,
+    limit: usize,
     len: usize,
 ) -> Result<(), std::io::Error> {
     let buffer_growth_interval = settings.buffer_growth_interval;
-    let estimate_decompressed_len = len * 2;
+    let estimate_decompressed_len = len.saturating_mul(2);
     let capacity = std::cmp::min(
-        bytes::buf::Limit::limit(&out_buf),
-        ((estimate_decompressed_len / buffer_growth_interval) + 1) * buffer_growth_interval,
+        limit,
+        (estimate_decompressed_len / buffer_growth_interval)
+            .saturating_add(1)
+            .saturating_mul(buffer_growth_interval),
     );
 
-    out_buf.get_mut().reserve(capacity);
+    out_buf.prepare(capacity).map_err(std::io::Error::other)?;
 
     #[cfg(any(feature = "gzip", feature = "deflate", feature = "zstd"))]
-    let mut out_writer = out_buf.writer();
+    let mut out_writer = Output(out_buf, limit);
 
     match settings.encoding {
         #[cfg(feature = "gzip")]
         CompressionEncoding::Gzip => {
-            let mut gzip_decoder = GzDecoder::new(&compressed_buf[0..len]);
+            // RFC 1952: a gzip file is a series of members. The multi-member
+            // reader reads each to its trailer and refuses what is not one.
+            let mut gzip_decoder = MultiGzDecoder::new(&compressed_buf[0..len]);
             std::io::copy(&mut gzip_decoder, &mut out_writer)?;
         }
         #[cfg(feature = "deflate")]
         CompressionEncoding::Deflate => {
-            let mut deflate_decoder = ZlibDecoder::new(&compressed_buf[0..len]);
-            std::io::copy(&mut deflate_decoder, &mut out_writer)?;
+            inflate_exactly(&compressed_buf[0..len], &mut out_writer)?;
         }
         #[cfg(feature = "zstd")]
         CompressionEncoding::Zstd => {
-            let mut zstd_decoder = Decoder::new(&compressed_buf[0..len])?;
+            let input = &compressed_buf[..len];
+            check_zstd_windows(input)?;
+            let mut zstd_decoder = Decoder::new(input)?;
+            zstd_decoder.window_log_max(ZSTD_WINDOW_LOG)?;
             std::io::copy(&mut zstd_decoder, &mut out_writer)?;
         }
     }
 
-    compressed_buf.advance(len);
+    compressed_buf.bytes.advance(len);
 
+    Ok(())
+}
+
+#[cfg(feature = "zstd")]
+const ZSTD_WINDOW_LOG: u32 = 23;
+
+/// Check each frame before the decoder can take its single-pass shortcut.
+#[cfg(feature = "zstd")]
+fn check_zstd_windows(mut input: &[u8]) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::mem::MaybeUninit;
+    use zstd::zstd_safe::{find_frame_compressed_size, zstd_sys};
+
+    while !input.is_empty() {
+        let mut header = MaybeUninit::uninit();
+        // SAFETY: input is a readable slice and header is writable storage.
+        // The library initializes header on return of zero.
+        let result = unsafe {
+            zstd_sys::ZSTD_getFrameHeader(header.as_mut_ptr(), input.as_ptr().cast(), input.len())
+        };
+        if result != 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "invalid zstd frame header",
+            ));
+        }
+        // SAFETY: the successful call above initialized the header.
+        let header = unsafe { header.assume_init() };
+        if header.windowSize > 1 << ZSTD_WINDOW_LOG {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "zstd frame window exceeds 8 MiB",
+            ));
+        }
+        let size = find_frame_compressed_size(input)
+            .ok()
+            .filter(|size| *size != 0 && *size <= input.len())
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "invalid zstd frame size"))?;
+        input = &input[size..];
+    }
+    Ok(())
+}
+
+/// One zlib stream, which must reach its end, Adler-32 checked, at the end of
+/// `input`, as gRPC core's `ZlibBody` requires. flate2's read decoder ends
+/// at the end of its input whether or not the stream did. Each step flushes
+/// nothing: miniz_oxide's `Finish` expects the whole output in one call.
+#[cfg(feature = "deflate")]
+fn inflate_exactly(input: &[u8], out_writer: &mut impl std::io::Write) -> std::io::Result<()> {
+    use flate2::{Decompress, FlushDecompress, Status};
+    use std::io::{Error, ErrorKind};
+    let mut inflater = Decompress::new(true);
+    let mut chunk = vec![0; 32 * 1024];
+    loop {
+        let (read, written) = (inflater.total_in(), inflater.total_out());
+        let used = usize::try_from(read).expect("input length fits usize");
+        let status = inflater
+            .decompress(&input[used..], &mut chunk, FlushDecompress::None)
+            .map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
+        let produced =
+            usize::try_from(inflater.total_out() - written).expect("produced bytes fit the chunk");
+        out_writer.write_all(&chunk[..produced])?;
+        match status {
+            Status::StreamEnd => break,
+            _ if inflater.total_in() == read && produced == 0 => {
+                return Err(Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "deflate stream ends before its end",
+                ));
+            }
+            _ => {}
+        }
+    }
+    if inflater.total_in() != input.len() as u64 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "data follows the end of the deflate stream",
+        ));
+    }
     Ok(())
 }
 
@@ -343,6 +483,162 @@ mod tests {
     use http::HeaderValue;
 
     use super::*;
+
+    #[test]
+    fn refused_encoding_retains_typed_bytes_and_reason() {
+        use std::error::Error as _;
+
+        for value in [b"unknown".as_slice(), b"gzip", b"\xffzip"] {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                ENCODING_HEADER,
+                http::HeaderValue::from_bytes(value).unwrap(),
+            );
+            let status = CompressionEncoding::from_encoding_header(
+                &headers,
+                EnabledCompressionEncodings::default(),
+            )
+            .unwrap_err();
+            assert_eq!(status.code(), crate::Code::Unimplemented);
+            let expected = match std::str::from_utf8(value) {
+                Ok(value) => format!("Content is compressed with `{value}` which isn't supported"),
+                Err(_) => "Compression rejected".to_owned(),
+            };
+            assert_eq!(status.message(), expected);
+            let error = status
+                .source()
+                .unwrap()
+                .downcast_ref::<CompressionError>()
+                .unwrap();
+            assert_eq!(error.received(), value);
+            assert_eq!(error.reason(), CompressionErrorReason::Unsupported);
+            assert_eq!(
+                status.metadata().get(ACCEPT_ENCODING_HEADER).unwrap(),
+                "identity"
+            );
+        }
+
+        let mut headers = http::HeaderMap::new();
+        headers.insert(ENCODING_HEADER, http::HeaderValue::from_static("identity"));
+        assert_eq!(
+            CompressionEncoding::from_encoding_header(
+                &headers,
+                EnabledCompressionEncodings::default(),
+            )
+            .unwrap(),
+            None
+        );
+        #[cfg(feature = "gzip")]
+        {
+            headers.insert(ENCODING_HEADER, http::HeaderValue::from_static("gzip"));
+            let mut enabled = EnabledCompressionEncodings::default();
+            enabled.enable(CompressionEncoding::Gzip);
+            assert_eq!(
+                CompressionEncoding::from_encoding_header(&headers, enabled).unwrap(),
+                Some(CompressionEncoding::Gzip)
+            );
+        }
+    }
+
+    /// A message decodes only as complete coded data its bytes hold
+    /// exactly (Boundless #280).
+    #[cfg(all(feature = "gzip", feature = "deflate", feature = "zstd"))]
+    #[test]
+    fn a_message_decodes_only_as_complete_coded_data() {
+        use std::io::Write as _;
+
+        fn gzip(data: &[u8]) -> Vec<u8> {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(data).unwrap();
+            e.finish().unwrap()
+        }
+        fn zlib(data: &[u8]) -> Vec<u8> {
+            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(data).unwrap();
+            e.finish().unwrap()
+        }
+        fn zstd(data: &[u8]) -> Vec<u8> {
+            zstd::encode_all(data, 3).unwrap()
+        }
+        fn decode(encoding: CompressionEncoding, input: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+            let mut compressed = Buffer::new(input.len(), 8192, false);
+            compressed.bytes.extend_from_slice(input);
+            let mut out = Buffer::new(0, 8192, true);
+            out.set_limit(1024 * 1024);
+            decompress(
+                CompressionSettings {
+                    encoding,
+                    buffer_growth_interval: 8 * 1024,
+                },
+                &mut compressed,
+                &mut out,
+                1024 * 1024,
+                input.len(),
+            )?;
+            assert!(compressed.is_empty(), "the message's bytes are used");
+            Ok(out.to_vec())
+        }
+
+        // A message larger than one inflate chunk decodes whole.
+        let large: Vec<u8> = (0..200_000u32).flat_map(|n| n.to_le_bytes()).collect();
+        type Encode = fn(&[u8]) -> Vec<u8>;
+        let encoders: [(CompressionEncoding, Encode, bool); 3] = [
+            (CompressionEncoding::Gzip, gzip, true),
+            (CompressionEncoding::Deflate, zlib, false),
+            (CompressionEncoding::Zstd, zstd, true),
+        ];
+        for (encoding, encode, continues) in encoders {
+            let first = encode(b"first");
+            let second = encode(b"second");
+            assert_eq!(decode(encoding, &first).unwrap(), b"first", "{encoding:?}");
+            assert_eq!(
+                decode(encoding, &encode(&large)).unwrap(),
+                large,
+                "{encoding:?}"
+            );
+            let two = decode(encoding, &[first.clone(), second].concat());
+            if continues {
+                assert_eq!(two.unwrap(), b"firstsecond", "{encoding:?}");
+            } else {
+                assert!(two.is_err(), "{encoding:?} two streams: {two:?}");
+            }
+            for (case, input) in [
+                (
+                    "trailing garbage",
+                    [first.clone(), b"garbage".to_vec()].concat(),
+                ),
+                ("trailing zeros", [first.clone(), vec![0; 8]].concat()),
+                ("checksum cut", first[..first.len() - 4].to_vec()),
+                ("cut to half", first[..first.len() / 2].to_vec()),
+                ("empty", Vec::new()),
+            ] {
+                let error = decode(encoding, &input).unwrap_err();
+                assert_ne!(
+                    error.kind(),
+                    std::io::ErrorKind::WriteZero,
+                    "{encoding:?} {case}"
+                );
+            }
+        }
+        // The decompressed-size limit still refuses as the limit.
+        let encoded = zlib(&large);
+        let mut compressed = Buffer::new(encoded.len(), 8192, false);
+        compressed.bytes.extend_from_slice(&encoded);
+        let len = compressed.len();
+        let mut out = Buffer::new(0, 8192, false);
+        let error = decompress(
+            CompressionSettings {
+                encoding: CompressionEncoding::Deflate,
+                buffer_growth_interval: 8 * 1024,
+            },
+            &mut compressed,
+            &mut out,
+            1024,
+            len,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+    }
 
     #[test]
     fn convert_none_into_header_value() {
