@@ -9,6 +9,17 @@ Based on upstream `tonic-v0.14.6`
 The default `master` branch mirrors grpc/grpc-rust; Boundless pins patches
 from the `boundless` branch after review.
 
+## Preserve the local outgoing coded length
+
+Upstream's `finish_encoding` returns `OutOfRange` with the sizes in the status
+text and publishes no oversized frame. The client body passes the status to
+the transport, where it can become a stream reset. Keep the status, its text,
+both size checks, and the same failed frame boundary. Attach the size fact at
+that existing check so Boundless's `grpc::custody::UploadBody` can record it
+before the transport consumes the status. The codec test verifies the typed
+cause, and Boundless #1558 verifies both the early response path and a producer
+blocked on response delivery. Upstream report draft awaits the owner.
+
 ## Terminal response provenance, message boundaries and receive limits
 
 Boundless #1198, #1205, #1207, #1357, #1360 and #1430 distinguish a status
