@@ -4,8 +4,15 @@ Release 0.14.9 supplies the zstd 0.14.3 manifest floor and initializes the
 reserved message header before calling the encoder. The retained window
 check selects zstd's experimental frame inspection API.
 
-Based on upstream `tonic-v0.14.6`
-(`6cb6056b5a748bc5a29bd48f4602dbc4e552bb7d`). Keep upstream history and licenses.
+Based on upstream `tonic-v0.14.9`
+(`4c0f455c264fe2ec9f9ab5d0cc7fd2824d5daf70`). Keep upstream history and licenses.
+The patches below were first written on `tonic-v0.14.6`
+(`6cb6056b5a748bc5a29bd48f4602dbc4e552bb7d`). Their 0.14.6 comparisons and
+pool receipts are historical. Each section names its comparison on 0.14.9.
+The current qualification is 27 codec and status tests passed at `7f8d17a5`
+(pool run `rt-04bfd96f77ba48e8b910fabe8c7a09f6`). It includes the measured
+outgoing status, typed receive causes, complete-message checks, the zstd
+window refusal and bounded staging.
 The default `master` branch mirrors grpc/grpc-rust; Boundless pins patches
 from the `boundless` branch after review.
 
@@ -24,7 +31,7 @@ blocked on response delivery. Upstream report draft awaits the owner.
 
 Boundless #1198, #1205, #1207, #1357, #1360 and #1430 distinguish a status
 received from the server from a codec or transport failure with the same code.
-Tonic 0.14.6 also accepts a trailer frame without checking its pending message,
+Tonic 0.14.9, like 0.14.6, also accepts a trailer frame without checking its pending message,
 and its native EOF check only checks for buffered bytes. A consumed nonzero
 prefix with no payload can therefore leave an empty buffer at an incomplete
 boundary. The prefix and inflate limits both returned only a status code and
@@ -44,7 +51,7 @@ The decoder fixtures exercise both partial framing states at both end paths,
 terminal status provenance when the message decoder changes its numeric code,
 and the actual coded and inflated limit checks. Upstream source for comparison
 is `tonic/src/codec/decode.rs`, `tonic/src/status.rs` and
-`tonic/src/client/grpc.rs` at `tonic-v0.14.6`.
+`tonic/src/client/grpc.rs` at `tonic-v0.14.9` (first compared at `tonic-v0.14.6`).
 
 Tonic v0.14.9 still checks only buffered bytes at native EOF and accepts
 trailers before checking the message state. The upstream default branch
@@ -117,8 +124,8 @@ Regression: `codec::compression::tests::a_message_decodes_only_as_complete_coded
 decodes, for each encoding, one stream, two streams, trailing garbage,
 trailing zeros, a cut checksum, a stream cut in half, an empty message and a
 message larger than one inflate chunk, and checks the size limit.
-`cargo test -p tonic --lib --features gzip,deflate,zstd -- codec::` (8 passed)
-and `cargo test -p compression` (63 passed) pass on macOS arm64. Retire when
+Historical, on the 0.14.6 base: `cargo test -p tonic --lib --features gzip,deflate,zstd -- codec::` (8 passed)
+and `cargo test -p compression` (63 passed) passed on macOS arm64. Retire when
 upstream checks that decoding used the whole message.
 
 ## Bound the zstd receive window
@@ -126,7 +133,7 @@ upstream checks that decoding used the whole message.
 At the existing compressed-message checkpoint, read each frame header and
 extent using libzstd, and refuse a declared window greater than 8 MiB. Keep
 the streaming decoder's window log at 23 for its native history allocations.
-Upstream 0.14.6 uses the decoder's default window policy. In pinned libzstd
+Upstream 0.14.9, like 0.14.6, uses the decoder's default window policy. In pinned libzstd
 1.5.7, the complete-frame shortcut at zstd_decompress.c:2185–2202 runs before
 the history-window check at :2231. A complete frame with a known decoded
 size can therefore finish within the caller's output space without the
@@ -166,7 +173,7 @@ the same streaming boundaries. The bounded mode supplies no new error,
 retry, response ownership or cancellation policy.
 
 The bounded codec tests exercise exact wire sizes, the encoded-size
-failure, all three compressors and complete coded input. Pool run
+failure, all three compressors and complete coded input. Historical, on the 0.14.6 base: pool run
 `rt-26747e27b45342f0a628b3009d284dfa` on macOS at `88ef57c` passed 82
 Tonic library tests. Strict Clippy had four existing style diagnostics,
 also present on the base `fcd2807`, where the removed codec interfaces
