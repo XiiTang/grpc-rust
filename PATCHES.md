@@ -37,8 +37,9 @@ prefix with no payload can therefore leave an empty buffer at an incomplete
 boundary. The prefix and inflate limits both returned only a status code and
 display text.
 
-`StreamingInner::check_message_boundary` runs at a trailer frame or native
-EOF, before choosing the terminal status. It retains request cancellation
+`StreamingInner::end_of_stream` runs at native EOF and, before the trailers
+are kept, at a trailer frame, so an incomplete message never becomes the
+stream's received status. It retains request cancellation
 handling and the existing limit and compression algorithms. The codec exposes
 typed causes for an incomplete frame, an announced coded size beyond its cap,
 and output exceeding its inflate cap. The last carries the configured cap
@@ -53,14 +54,12 @@ and the actual coded and inflated limit checks. Upstream source for comparison
 is `tonic/src/codec/decode.rs`, `tonic/src/status.rs` and
 `tonic/src/client/grpc.rs` at `tonic-v0.14.9` (first compared at `tonic-v0.14.6`).
 
-Tonic v0.14.9 still checks only buffered bytes at native EOF and accepts
-trailers before checking the message state. The upstream default branch
-has the same decoder at `cb8916a0d0bc8b741a4127872f16b41a92ece8a7`.
-[Upstream decoder](https://github.com/grpc/grpc-rust/blob/4c0f455c264fe2ec9f9ab5d0cc7fd2824d5daf70/tonic/src/codec/decode.rs#L280-L329)
-
-The incomplete-message framing fix is tracked upstream and the issue is open.
-Retire this part of the patch when a stable Tonic release checks both message
-boundaries. [grpc/grpc-rust #3093](https://github.com/grpc/grpc-rust/issues/3093)
+Upstream commit 860c8b56 (merged after tonic-v0.14.9, not yet released) adds
+`end_of_stream` with the same empty-buffer and `State::ReadHeader` check at
+both ends, and is carried here; it retires with the next release. On top of
+it the fork keeps the typed `DecodeFailure::Truncated` cause and the check
+before a trailer frame's fields are kept. Upstream's
+`codec::decode::end_of_stream_tests` run with the fork's decoder cases.
 
 The fork requires an empty buffer and
 `State::ReadHeader` at both boundaries. An incomplete message returns one
